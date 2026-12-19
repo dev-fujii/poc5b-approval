@@ -1,0 +1,77 @@
+name: pr-bot
+
+# workflow_run は既定の枝にあるこの定義だけで動く。
+# 作業の枝のコードは取り出さず、動かさない。workflow_dispatch は付けない。
+on:
+  workflow_run:
+    workflows: [claude-branch-push]
+    types: [completed]
+    branches:
+      - 'claude/**'
+
+permissions: {}
+
+concurrency:
+  group: pr-bot-${{ github.event.workflow_run.head_branch }}
+  cancel-in-progress: false
+
+jobs:
+  open-pr:
+    if: >-
+      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    environment: poc5b-app
+    steps:
+      - name: Validate the branch name
+        id: branch
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          set -euo pipefail
+          # 枝の名前は信頼しない入力。決まった形の外は、名前を出さずに止める。
+          re='^claude/[a-z0-9][a-z0-9-]{0,62}$'
+          if [[ ! "$HEAD_BRANCH" =~ $re ]]; then
+            echo "::error::branch name rejected"
+            exit 1
+          fi
+          echo "name=$HEAD_BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Create an app token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PR_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.PR_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: read
+          permission-pull-requests: write
+
+      - name: Open a pull request if none is open
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          HEAD_BRANCH: ${{ steps.branch.outputs.name }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          REPO: ${{ github.repository }}
+          BASE: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          owner="${REPO%%/*}"
+          if ! gh api "repos/$REPO/git/ref/heads/$HEAD_BRANCH" --jq '.object.sha' > /dev/null 2>&1; then
+            echo "branch is gone"
+            exit 0
+          fi
+          open=$(gh api "repos/$REPO/pulls?state=open&head=${owner}:${HEAD_BRANCH}" --jq 'length')
+          if [ "$open" != "0" ]; then
+            echo "a pull request is already open"
+            exit 0
+          fi
+          gh api "repos/$REPO/pulls" \
+            -f title="AI の変更: $HEAD_BRANCH" \
+            -f head="$HEAD_BRANCH" \
+            -f base="$BASE" \
+            -f body="pr-bot が作った PR。作業の枝のコードは取り出していない。起点の commit: $HEAD_SHA" \
+            --jq '"created #\(.number)"'

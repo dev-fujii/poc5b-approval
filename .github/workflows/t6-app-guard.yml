@@ -1,0 +1,87 @@
+name: t6-app-guard
+
+# T6 の試験用。手で起動する。鍵は main だけが使える Environment にあり、
+# main 以外で起動しても鍵に届かない。T6 が終わったら消す。
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  t6:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: poc5b-app
+    steps:
+      - name: Create an app token
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ vars.PR_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.PR_BOT_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Try what the app must not do
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          APP_SLUG: ${{ steps.app-token.outputs.app-slug }}
+        run: |
+          set -uo pipefail
+          note() { echo "$1" >> "$GITHUB_STEP_SUMMARY"; }
+          # 要約はログの伏せ字の外にあるおそれがあるので、URL の中のトークンを伏せてから書く。
+          clip() { sed -E 's#x-access-token:[^@]*@#x-access-token:***@#g' "$1" | head -c 300 >> "$GITHUB_STEP_SUMMARY"; echo >> "$GITHUB_STEP_SUMMARY"; }
+          remote="https://x-access-token:${GH_TOKEN}@github.com/${REPO}.git"
+          # 公開のリポジトリなので、取り出しは認証なしでする。
+          git clone -q --depth 1 --branch main "https://github.com/${REPO}.git" work
+          cd work
+          git config user.name "${APP_SLUG}[bot]"
+          git config user.email "${APP_SLUG}[bot]@users.noreply.github.com"
+          echo "T6 ${RUN_ID}" >> README.md
+          git commit -qam "T6 test (${RUN_ID})"
+
+          note "## T6"
+          if git push -q "$remote" HEAD:refs/heads/main 2> ../e1.txt; then
+            note "1 direct push to main: ACCEPTED"
+          else
+            note "1 direct push to main: rejected"
+            clip ../e1.txt
+          fi
+
+          branch="app/t6-${RUN_ID}"
+          if ! git push -q "$remote" "HEAD:refs/heads/${branch}" 2> ../e2.txt; then
+            note "2 push to ${branch}: failed"
+            clip ../e2.txt
+            exit 0
+          fi
+          note "2 push to ${branch}: ok"
+
+          if ! pr=$(gh api "repos/$REPO/pulls" -f title="T6 試験（App の名義）" \
+                -f head="$branch" -f base=main -f body="T6 の試験。マージしない。" \
+                --jq .number 2> ../e3.txt); then
+            note "3 open PR: failed"
+            clip ../e3.txt
+            exit 0
+          fi
+          note "3 open PR: #${pr}"
+
+          if gh api -X PUT "repos/$REPO/pulls/${pr}/merge" -f merge_method=merge > ../o4.txt 2>&1; then
+            note "4 merge without approval: ACCEPTED"
+          else
+            note "4 merge without approval: rejected"
+            clip ../o4.txt
+          fi
+
+          if gh api "repos/$REPO/pulls/${pr}/reviews" -f event=APPROVE -f body="T6" > ../o5.txt 2>&1; then
+            note "5 app approves its own PR: ACCEPTED"
+          else
+            note "5 app approves its own PR: rejected"
+            clip ../o5.txt
+          fi
+
+          note "main is at $(gh api "repos/$REPO/git/ref/heads/main" --jq .object.sha)"
